@@ -97,10 +97,14 @@ def route(env, response_headers):
     if method=="GET":
         if path=="/api/config":
             return 200,dict(user=actor,site=membership["site"],officer=officer,scenes=SCENES,types={c:v[0] for c,v in RULES.items()} if officer else {}),None
-        if path=="/api/orders":
+        if path=="/api/rectifications/pending":
+            return 200,store.pending_rectifications(actor),None
+        if path in ("/api/orders","/api/rectifications"):
             cursor=parse_qs(env.get("QUERY_STRING","")).get("before",["9223372036854775807"])[0]
             if not re.fullmatch(r"[0-9]{1,19}",cursor) or int(cursor)>2**63-1:
                 raise Problem(400,"分页位置无效。")
+            if path=="/api/rectifications":
+                return 200,store.rectifications(actor,int(cursor)),None
             return 200,store.listing(actor,officer,int(cursor)),None
         status=re.fullmatch("/api/orders/"+KEY+"/status",path)
         if status:
@@ -164,7 +168,7 @@ def route(env, response_headers):
             if not officer:
                 raise Problem(403,"仅专职安全员可确认工单。")
             data=payload(env,131072)
-            return 200,store.confirm(match[1],actor,data.get("decisions"),data.get("additions",[])),None
+            return 200,store.confirm(match[1],actor,data.get("decisions"),data.get("additions",[]),data.get("instruction")),None
     else:
         raise Problem(405,"不支持的请求方法。")
     raise Problem(404,"未找到。")

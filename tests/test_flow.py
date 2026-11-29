@@ -140,10 +140,12 @@ class Flow(unittest.TestCase):
         body=dict(photo=self.photo,note="完成整改",revision=0)
         self.assertEqual(self.http("POST",rectify,"bob",body)[0],404)
         self.assertEqual(self.http("POST",rectify,"alice",body)[0],200)
+        self.assertEqual(store.pending_rectifications("alice")["pending"],0)
         verify="/api/verify/"+key
         decision=dict(revision=1,approved=False,note="仍需补充")
         self.assertEqual(self.http("POST",verify,"alice",decision)[0],403)
         self.assertEqual(self.http("POST",verify,"officer",decision)[0],200)
+        self.assertEqual(store.pending_rectifications("alice")["pending"],1)
         self.assertEqual(self.http("POST",rectify,"alice",body)[0],409)
         body["revision"]=1
         self.assertEqual(self.http("POST",rectify,"alice",body)[0],200)
@@ -165,13 +167,38 @@ class Flow(unittest.TestCase):
         self.assertTrue({"items","history","decisions"}.isdisjoint(draft))
         self.assertIn("history",json.loads(self.http("GET",detail,"officer")[1]))
         entry=dict(code="P01",position="中间的工人",evidence="头部裸露",scenes=[])
-        payload=dict(decisions=[],additions=[entry])
+        def inbox(user="alice"):
+            return json.loads(self.http("GET","/api/rectifications",user)[1])["rows"]
+        self.assertEqual(inbox(),[])
+        payload=dict(decisions=[],additions=[entry],instruction="重新佩戴安全帽并上传现场照片。")
+        self.assertEqual(self.http("POST","/api/confirm/"+key,"officer",dict(payload,instruction=" "))[0],400)
         self.assertEqual(self.http("POST","/api/confirm/"+key,body=payload)[0],403)
         self.assertEqual(self.http("POST","/api/confirm/"+key,"officer",payload)[0],200)
         issued=json.loads(self.http("GET",detail)[1])
+        self.assertEqual(issued["instruction"],payload["instruction"])
+        self.assertEqual([r["id"] for r in inbox()],[key])
+        self.assertEqual(inbox("bob"),[])
+        self.assertEqual(inbox("other"),[])
+        self.assertEqual(json.loads(self.http("GET","/api/rectifications/pending")[1])["pending"],1)
         self.assertEqual(issued["items"][0]["origin"],"人工补录")
         self.assertEqual((issued["status"],issued["hours"]),("待整改",48))
         self.assertTrue({"history","decisions","original_items"}.isdisjoint(issued))
+
+    def test_rectification_pagination_and_overdue(self):
+        key=store.enqueue("alice","first",self.photo)
+        with store.database(True) as db:
+            db.execute("""INSERT INTO jobs(id,site,actor,idem,digest,state,report)
+                SELECT lpad(to_hex(n),32,'0'),'A','alice',n::text,digest,'done',
+                jsonb_build_object('status','待整改','issued','2024-01-01T00:00:00Z',
+                                  'deadline','2024-01-03T00:00:00Z')
+                FROM jobs CROSS JOIN generate_series(1,53) AS n WHERE id=%s""",(key,))
+        first=store.rectifications("alice",2**63-1)
+        second=store.rectifications("alice",first["next"])
+        self.assertEqual((len(first["rows"]),len(second["rows"]),second["next"]),(50,3,None))
+        self.assertEqual(len({r["id"] for r in first["rows"]+second["rows"]}),53)
+        self.assertEqual(store.pending_rectifications("alice")["pending"],53)
+        self.assertEqual(store.pending_rectifications("bob")["pending"],0)
+        self.assertEqual(self.http("GET","/api/rectifications",query="before=bad")[0],400)
 
     def test_process_race_and_recovery(self):
         with multiprocessing.get_context("spawn").Pool(4) as pool:

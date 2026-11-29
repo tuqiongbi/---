@@ -111,7 +111,7 @@ def detail(key,actor,officer):
             if report["status"]=="待确认":
                 return dict(view,status="待确认")
             published=("status","items","hours","owner","issued","deadline","confirmed_by","revision",
-                       "rectification_note","verification_note")
+                       "rectification_note","verification_note","instruction")
             return dict(view,**{field:report[field] for field in published if field in report})
         trail=db.execute("SELECT event,actor,at,details FROM audit WHERE job=%s AND event IN ('confirmed','rectified','verified','returned') ORDER BY seq",(key,))
         return {**report,**view,"audit":[dict(r) for r in trail]}
@@ -125,7 +125,24 @@ def listing(actor,officer,before):
             FROM jobs WHERE seq<%s AND site=%s AND (actor=%s OR %s) ORDER BY seq DESC LIMIT 51""",(before,site.get(),actor,officer)).fetchall()
     return dict(rows=[dict(r) for r in rows[:50]],next=rows[49]["seq"] if len(rows)>50 else None)
 
-def confirm(key, actor, decisions, additions=()):
+def pending_rectifications(actor):
+    with database() as db:
+        return db.execute("""SELECT count(*) AS pending, max(seq) AS newest
+            FROM jobs WHERE site=%s AND actor=%s AND report->>'issued' IS NOT NULL
+            AND report->>'status'='待整改'""",(site.get(),actor)).fetchone()
+
+
+def rectifications(actor,before):
+    with database() as db:
+        rows=db.execute("""SELECT seq,id,state,created,report->>'status' AS status,
+            report->>'deadline' AS deadline, report->>'instruction' AS instruction
+            FROM jobs WHERE site=%s AND actor=%s AND seq<%s AND report->>'issued' IS NOT NULL
+            AND report->>'status' IN ('待整改','待复核','已闭环')
+            ORDER BY seq DESC LIMIT 51""",(site.get(),actor,before)).fetchall()
+    return dict(rows=rows[:50],next=rows[49]["seq"] if len(rows)>50 else None)
+
+
+def confirm(key, actor, decisions, additions=(), instruction=None):
     with database(True) as db:
         row=lookup(db,key,actor,True,"report",lock=True)
         order=dict(row["report"] or {})
@@ -154,6 +171,13 @@ def confirm(key, actor, decisions, additions=()):
                 raise Problem(400,"补录场景无效。")
             accepted.append(grade(dict(code=item["code"],position=item["position"].strip(),
                                        evidence=item["evidence"].strip(),scenes=scenes,uncertain=False,origin="人工补录")))
+        if instruction is not None and (not isinstance(instruction,str) or len(instruction)>1000):
+            raise Problem(400,"整改意见应为 1000 字以内的文字。")
+        if accepted:
+            if instruction is not None and not instruction.strip():
+                raise Problem(400,"请填写下发的整改意见。")
+            order["instruction"]=(instruction.strip() if instruction is not None else
+                                  "；".join(dict.fromkeys(item["action"] for item in accepted)))
         now=datetime.now(timezone.utc)
         order.update(original_items=order["items"],decisions=decisions,items=accepted,
                      confirmed_by=actor,status="待整改" if accepted else "未发现隐患")
@@ -163,7 +187,7 @@ def confirm(key, actor, decisions, additions=()):
         if accepted:
             order.update(issued=now.isoformat(),deadline=(now+timedelta(hours=order["hours"])).isoformat())
         db.execute("UPDATE jobs SET report=%s WHERE id=%s",(json.dumps(order,ensure_ascii=False),key))
-        event(db,key,"confirmed",actor,dict(decisions=decisions,additions=list(additions)))
+        event(db,key,"confirmed",actor,dict(decisions=decisions,additions=list(additions),note=order.get("instruction")))
     return {"id":key}
 
 def rectify(key, actor, officer, previous_revision, note, photo):

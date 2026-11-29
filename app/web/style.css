@@ -6,3 +6,8 @@
 .signin input{display:block;width:100%;font:inherit;color:inherit;padding:9px 12px;border:1px solid #aab8ae;border-radius:6px}
 #logout{border:1px solid #7f9b8c;white-space:nowrap}
 nav{flex-wrap:wrap}
+[hidden]{display:none!important}.identity{font-size:14px;color:#52675b}.upload-card{max-width:780px}.upload-controls{display:flex;align-items:center;gap:8px}.upload-controls .primary{margin-left:auto}
+.badge{display:inline-block;background:#ba3435;color:white;border-radius:1em;min-width:1.6em;padding:0 .4em;font-size:12px;font-weight:700}
+#notice{position:fixed;bottom:24px;right:24px;z-index:2;background:white;border:1px solid #b6cbbd;border-left:5px solid #a52b31;padding:15px 20px;border-radius:8px;box-shadow:0 6px 26px #193e3529;max-width:calc(100vw - 32px)}
+#notice button{padding:3px 9px;margin-right:6px}.records>button{display:block;text-align:left;width:100%;margin:8px 0;padding:12px 14px}.records small{display:block;color:#516359}.due-late{color:#a02929}.issued-note{border-left:4px solid #25674c;background:#edf4ee;padding:10px 14px;white-space:pre-wrap;overflow-wrap:anywhere}.order-head{margin-bottom:12px}.order-head strong{color:#175f48}.serial{overflow-wrap:anywhere;font:13px/1.5 ui-monospace,monospace;color:#59675e}#original img{display:block}.records .row-title{font-weight:650}.layout>*{min-width:0}#receipt{color:#52675b}#result h2{margin-top:12px}
+.review-note{display:block;margin-top:18px;font-weight:650}.records .row-title{overflow-wrap:anywhere}
