@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS memberships (
     actor text PRIMARY KEY, site text NOT NULL, officer boolean NOT NULL DEFAULT false
 );
+REVOKE INSERT, UPDATE ON memberships FROM inspection;
 CREATE TABLE IF NOT EXISTS evidence (
     digest text PRIMARY KEY, staged bytea, created timestamptz NOT NULL DEFAULT now(),
     available timestamptz NOT NULL DEFAULT now(), token text, archived_at timestamptz,

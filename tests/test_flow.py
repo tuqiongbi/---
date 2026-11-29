@@ -14,6 +14,7 @@ from PIL import Image
 from app import ops, server, store, evidence
 from app.db import pool
 from psycopg import sql
+from deploy.sync_memberships import synchronize
 from app.knowledge import grade
 from app.vision import analyze, items, ModelError
 
@@ -58,6 +59,23 @@ class Flow(unittest.TestCase):
         Image.new("RGB",(20,10)).save(buf,"PNG")
         self.photo="data:image/png;base64,"+base64.b64encode(buf.getvalue()).decode()
         self.key=str(uuid.uuid4())
+
+    def test_repeat_membership_configuration(self):
+        members = {"alice": {"site": "A", "role": "inspector"},
+                   "officer": {"site": "A", "role": "officer"}}
+        def snapshot():
+            with store.database() as db:
+                return db.execute("SELECT actor, officer, xmin::text AS version FROM memberships ORDER BY actor").fetchall()
+        synchronize(members)
+        initial = snapshot()
+        self.assertEqual([(r["actor"], r["officer"]) for r in initial], [("alice", False), ("officer", True)])
+        synchronize(members)
+        self.assertEqual(snapshot(), initial)
+        members["alice"]["role"] = "officer"
+        synchronize(members)
+        updated = snapshot()
+        self.assertTrue(updated[0]["officer"])
+        self.assertEqual(updated[1], initial[1])
 
     def http(self,method,path,user="alice",body=None,csrf="1",query=""):
         raw=json.dumps(body).encode()
@@ -111,7 +129,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.http("GET","/api/orders/"+key+"/proof/2","bob")[0],404)
         self.assertEqual(self.http("GET","/api/orders/"+key+"/proof/2","officer")[0],200)
         self.assertEqual(store.detail(key,"alice",False)["status"],"已闭环")
-        
+
     def test_human_review_and_draft_visibility(self):
         _,data=self.http("POST","/api/analyze",body={"photo":self.photo})
         key=json.loads(data)["id"]

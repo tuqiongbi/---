@@ -14,7 +14,6 @@ def synchronize(memberships):
             raise ValueError("项目账号或角色无效。")
     with database(True) as db:
         db.execute("LOCK TABLE memberships IN EXCLUSIVE MODE")
-        db.execute("REVOKE INSERT, UPDATE ON memberships FROM inspection")
         for actor, entry in memberships.items():
             db.execute("""INSERT INTO memberships(actor, site, officer) VALUES (%s, %s, %s)
                           ON CONFLICT (actor) DO UPDATE SET site=EXCLUDED.site, officer=EXCLUDED.officer

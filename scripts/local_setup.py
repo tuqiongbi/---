@@ -1,5 +1,4 @@
 """Provision the TLS certificate and internal service secrets atomically."""
-import os
 import secrets
 import json
 import subprocess
@@ -36,6 +35,6 @@ def setup(root=ROOT):
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","90",
                         "-config",str(config),"-keyout",str(directory/"privkey.pem"),"-out",str(directory/"fullchain.pem")],
                        check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        for p in directory.iterdir(): p.chmod(0o444)
+        for p in directory.iterdir(): p.chmod(0o644 if p.name == "model_key" else 0o444)
         directory.rename(dest)
 if __name__=="__main__": setup()

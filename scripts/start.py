@@ -38,6 +38,9 @@ def start():
     os.chdir(ROOT)
     subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, check=True)
     config = json.loads(output(COMPOSE + ["config", "--format", "json"]))
+    for key in ("users", "memberships"):
+        if not Path(config["secrets"][key]["file"]).is_file():
+            raise SystemExit(f"账号配置文件缺失：{key}")
     gateway = config["services"]["gateway"]
     port = gateway["ports"][0]
     if Path(config["secrets"]["users"]["file"]).resolve() == ROOT / "deploy/local/users.htpasswd":
