@@ -1,0 +1,9 @@
+services:
+  tests:
+    extends: {file: compose.yaml, service: migrate}
+    profiles: [test]
+    depends_on: {migrate: {condition: service_completed_successfully}, objects-init: {condition: service_completed_successfully}}
+    environment: {S3_ENDPOINT: "http://objects:8333", S3_ACCESS_KEY_FILE: /run/secrets/s3_access, S3_SECRET_KEY_FILE: /run/secrets/s3_secret}
+    secrets: [db_admin,s3_access,s3_secret]
+    volumes: [./tests:/srv/tests:ro]
+    command: [python, -m, unittest, discover, -s, tests, -v]

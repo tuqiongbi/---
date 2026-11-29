@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!requirements.txt
+!app/
+!app/**
+!data/
+!data/clauses.json
+!data/hazards.md
+!deploy/
+!deploy/sync_memberships.py
+!scripts/
+!scripts/import_legacy.py
+**/__pycache__

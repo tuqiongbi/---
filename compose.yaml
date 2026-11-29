@@ -1,0 +1,151 @@
+name: site-inspection
+x-db: &db-env
+  PGHOST: db
+  PGDATABASE: inspection
+  PGUSER: inspection
+  PGPASSWORD_FILE: /run/secrets/db_password
+x-env: &env
+  <<: *db-env
+  S3_ENDPOINT: http://objects:8333
+  S3_ACCESS_KEY_FILE: /run/secrets/s3_access
+  S3_SECRET_KEY_FILE: /run/secrets/s3_secret
+x-app: &app
+  image: inspection-app:local
+  pull_policy: never
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:size=64m,mode=1777"]
+  mem_limit: 1g
+  pids_limit: 96
+  restart: unless-stopped
+  networks: [data]
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+x-ready: &ready
+  migrate: {condition: service_completed_successfully}
+  objects-init: {condition: service_completed_successfully}
+x-heartbeat: &heartbeat
+  test: [CMD, python, -c, "import os,time; assert time.time()-os.stat('/tmp/heartbeat').st_mtime<int(os.getenv('JOB_TIMEOUT','360'))+30"]
+  interval: 30s
+  timeout: 5s
+  retries: 2
+services:
+  db:
+    image: postgres:17-alpine
+    networks: [data]
+    environment: {POSTGRES_USER: postgres, POSTGRES_DB: inspection, POSTGRES_PASSWORD_FILE: /run/secrets/db_admin}
+    secrets: [db_password, db_admin]
+    volumes: [pg-data:/var/lib/postgresql/data, ./deploy/db-init.sh:/docker-entrypoint-initdb.d/10-role.sh:ro]
+    command: [postgres, -c, max_connections=100, -c, shared_buffers=128MB, -c, log_lock_waits=on]
+    shm_size: 256m
+    mem_limit: 1g
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d inspection"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *app
+    depends_on: {db: {condition: service_healthy}}
+    environment: {<<: *db-env, PGUSER: postgres, PGPASSWORD_FILE: /run/secrets/db_admin, MEMBERSHIPS_FILE: /run/secrets/memberships}
+    secrets: [db_admin,memberships]
+    command: [python, -m, deploy.sync_memberships]
+    restart: "no"
+  objects:
+    image: ${OBJECT_IMAGE:-chrislusf/seaweedfs:latest}
+    command: [server, -dir=/data, -s3, -s3.config=/run/secrets/objects_auth, -volume.max=4, -master.volumeSizeLimitMB=512]
+    secrets: [objects_auth]
+    networks: [data]
+    volumes: [evidence-data:/data]
+    restart: unless-stopped
+  objects-init:
+    <<: *app
+    depends_on: [objects]
+    environment: {S3_ENDPOINT: "http://objects:8333", S3_ACCESS_KEY_FILE: /run/secrets/s3_admin, S3_SECRET_KEY_FILE: /run/secrets/s3_admin_password}
+    secrets: [s3_admin,s3_admin_password]
+    command: [python, -m, app.evidence, init-bucket]
+    restart: "no"
+  gateway:
+    image: nginxinc/nginx-unprivileged:stable-alpine
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ["${LISTEN_ADDR:-127.0.0.1}:${HTTPS_PORT:-8443}:8443"]
+    entrypoint: [/bin/sh, /gateway.sh]
+    depends_on: {api: {condition: service_healthy}}
+    volumes: [./deploy/nginx.conf:/etc/nginx/nginx.conf:ro, ./deploy/gateway.sh:/gateway.sh:ro]
+    secrets: [users, tls_cert, tls_key, gateway_key]
+    networks: [edge]
+    healthcheck:
+      test: [CMD, wget, -q, --no-check-certificate, -O, /dev/null, "https://127.0.0.1:8443/gateway-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    tmpfs: ["/tmp:size=192m,mode=1777"]
+    restart: unless-stopped
+  api:
+    <<: *app
+    networks: [edge,data]
+    depends_on: *ready
+    environment: {<<: *env, GATEWAY_KEY_FILE: /run/secrets/gateway_key, QUEUE_LIMIT: "${QUEUE_LIMIT:-100}", STAGING_LIMIT: "${STAGING_LIMIT:-500}", HOURLY_UPLOAD_LIMIT: "${HOURLY_UPLOAD_LIMIT:-30}"}
+    secrets: [db_password,s3_access,s3_secret,gateway_key]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/readyz',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  archiver:
+    <<: *app
+    depends_on: *ready
+    environment: *env
+    secrets: [db_password,s3_access,s3_secret]
+    command: [python, -m, app.evidence]
+    healthcheck: *heartbeat
+  worker:
+    <<: *app
+    networks: [data,inference]
+    depends_on: *ready
+    environment:
+      <<: *env
+      VISION_BASE_URL: ${VISION_BASE_URL:-http://ollama:11434/v1}
+      VISION_MODEL: ${VISION_MODEL:-qwen2.5vl:3b}
+      REVIEW_MODEL: ${REVIEW_MODEL:-}
+      LOCAL_INFERENCE: ${LOCAL_INFERENCE:-1}
+      JOB_TIMEOUT: ${JOB_TIMEOUT:-1200}
+      MODEL_CALL_TIMEOUT: ${MODEL_CALL_TIMEOUT:-210}
+      VISION_MAX_SIDE: ${VISION_MAX_SIDE:-}
+      VISION_API_KEY_FILE: /run/secrets/model_key
+    secrets: [model_key,db_password,s3_access,s3_secret]
+    command: [python, -m, app.worker]
+    stop_grace_period: 25s
+    healthcheck: *heartbeat
+  ollama:
+    profiles: [local-model]
+    image: ollama/ollama:latest
+    volumes: [model-data:/root/.ollama]
+    networks: [inference]
+    restart: unless-stopped
+networks:
+  data: {internal: true}
+  edge: {}
+  inference: {}
+volumes:
+  pg-data: {}
+  evidence-data: {}
+  model-data: {}
+secrets:
+  objects_auth: {file: ./secrets/objects-auth.json}
+  memberships: {file: "${INSPECTION_MEMBERSHIPS_FILE:-./deploy/local/memberships.json}"}
+  users: {file: "${INSPECTION_USERS_FILE:-./deploy/local/users.htpasswd}"}
+  tls_cert: {file: ./secrets/fullchain.pem}
+  tls_key: {file: ./secrets/privkey.pem}
+  model_key: {file: ./secrets/model_key}
+  db_password: {file: ./secrets/db_password}
+  db_admin: {file: ./secrets/db_admin}
+  s3_admin: {file: ./secrets/s3_admin}
+  s3_admin_password: {file: ./secrets/s3_admin_password}
+  s3_access: {file: ./secrets/s3_access}
+  s3_secret: {file: ./secrets/s3_secret}
+  gateway_key: {file: ./secrets/gateway_key}
