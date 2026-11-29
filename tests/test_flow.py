@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from app import ops, server, store, evidence
+from app import ops, server, sessions, store, evidence
 from app.db import pool
 from psycopg import sql
 from deploy.sync_memberships import synchronize
@@ -77,14 +77,38 @@ class Flow(unittest.TestCase):
         self.assertTrue(updated[0]["officer"])
         self.assertEqual(updated[1], initial[1])
 
-    def http(self,method,path,user="alice",body=None,csrf="1",query=""):
+    def http(self,method,path,user="alice",body=None,csrf="1",query="",cookie=""):
         raw=json.dumps(body).encode()
         env=dict(REQUEST_METHOD=method,PATH_INFO=path,QUERY_STRING=query,HTTP_X_INSPECTOR=user,
-                 HTTP_X_GATEWAY_KEY="test-key",HTTP_X_INSPECTION_REQUEST=csrf,HTTP_IDEMPOTENCY_KEY=self.key,CONTENT_LENGTH=str(len(raw)),
+                 HTTP_X_GATEWAY_KEY="test-key",HTTP_COOKIE=cookie,HTTP_X_INSPECTION_REQUEST=csrf,HTTP_IDEMPOTENCY_KEY=self.key,CONTENT_LENGTH=str(len(raw)),
                  CONTENT_TYPE="application/json",**{"wsgi.input":io.BytesIO(raw)})
         status=[]
-        result=b"".join(server.application(env,lambda line,headers:status.append(int(line.split()[0]))))
+        def capture(line, headers):
+            status.append(int(line.split()[0]))
+            self.response_headers = dict(headers)
+        result=b"".join(server.application(env,capture))
         return status[0],result
+
+    def test_browser_logout_and_switch(self):
+        self.assertIn("账号登录", self.http("GET", "/")[1].decode())
+        self.assertEqual(self.http("GET", "/browser-api/config")[0], 401)
+        self.assertEqual(self.http("POST", "/session/login", csrf="")[0], 403)
+        self.assertEqual(self.http("POST", "/session/login")[0], 200)
+        first = self.response_headers["Set-Cookie"].split(";")[0]
+        status, body = self.http("GET", "/browser-api/config", cookie=first)
+        self.assertEqual((status, json.loads(body)["officer"]), (200, False))
+        self.assertEqual(self.http("POST", "/session/logout", csrf="", cookie=first)[0], 403)
+        self.assertEqual(self.http("POST", "/session/logout", cookie=first)[0], 200)
+        self.assertIn("Max-Age=0", self.response_headers["Set-Cookie"])
+        self.assertEqual(self.http("GET", "/browser-api/config", cookie=first)[0], 401)
+        self.assertEqual(self.http("POST", "/session/login", user="officer")[0], 200)
+        second = self.response_headers["Set-Cookie"].split(";")[0]
+        self.assertNotEqual(first, second)
+        self.assertTrue(json.loads(self.http("GET", "/browser-api/config", cookie=second)[1])["officer"])
+        with store.database(True) as db:
+            db.execute("UPDATE web_sessions SET expires_at=now() WHERE token_digest=%s",
+                       (sessions.current_key({"HTTP_COOKIE": second}),))
+        self.assertEqual(self.http("GET", "/browser-api/config", cookie=second)[0], 401)
 
     def test_access_and_flow(self):
         self.assertEqual(self.http("GET","/api/orders",user="")[0],401)

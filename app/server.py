@@ -13,13 +13,13 @@ import uuid
 from http import HTTPStatus
 from urllib.parse import parse_qs
 
-from . import store
+from . import sessions, store
 from .images import clean_photo
 from .knowledge import ROOT, RULES, SCENES, answer, passage_answer
 from .store import Problem
 
 LOG=logging.getLogger("gunicorn.error")
-STATIC={"/":("index.html","text/html; charset=utf-8"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
+STATIC={"/login.js":("login.js","text/javascript"),"/account.js":("account.js","text/javascript"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
 KEY=r"([a-f0-9]{12}|[a-f0-9]{32})"
 
 def payload(env,limit):
@@ -41,7 +41,11 @@ def payload(env,limit):
         raise Problem(400,"请求格式错误。")
     return data
 
-def route(env):
+def static_file(name, kind):
+    return 200, (ROOT/"app/web"/name).read_bytes(), kind
+
+
+def route(env, response_headers):
     path=env["PATH_INFO"]
     method=env["REQUEST_METHOD"]
     if path=="/readyz" and method=="GET":
@@ -51,18 +55,46 @@ def route(env):
         return 200,{"ready":True},None
     if not hmac.compare_digest(env.get("HTTP_X_GATEWAY_KEY","").encode(),secret("GATEWAY_KEY").encode()):
         raise Problem(403,"未认证网关。")
-    actor=env.get("HTTP_X_INSPECTOR","")
-    if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}",actor):
-        raise Problem(401,"需要认证。")
-    with store.database() as db:
-        membership=db.execute("SELECT site,officer FROM memberships WHERE actor=%s",(actor,)).fetchone()
-    if membership is None: raise Problem(403,"该账号尚未分配项目。")
+    if method=="POST" and (env.get("HTTP_X_INSPECTION_REQUEST")!="1" or env.get("HTTP_SEC_FETCH_SITE")=="cross-site"):
+        raise Problem(403,"请求来源无效。")
+    if method=="GET" and path in STATIC:
+        return static_file(*STATIC[path])
+    if method=="GET" and path=="/":
+        signed_in=sessions.membership(sessions.current_key(env))
+        return static_file("index.html" if signed_in else "login.html","text/html; charset=utf-8")
+
+    if path in ("/session/login", "/session/logout"):
+        if method!="POST":
+            raise Problem(405,"需要 POST。")
+        previous=sessions.current_key(env)
+        if path=="/session/login":
+            actor=env.get("HTTP_X_INSPECTOR","")
+            if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}",actor):
+                raise Problem(401,"需要认证。")
+            value=sessions.login(actor,previous)
+        else:
+            value=sessions.logout(previous)
+        response_headers.append(("Set-Cookie",value))
+        return 200,{"ok":True},None
+
+    if path.startswith("/browser-api/") or (path.startswith("/api/") and env.get("HTTP_SEC_FETCH_MODE")):
+        membership=sessions.membership(sessions.current_key(env))
+        if membership is None:
+            raise Problem(401,"请重新登录。")
+        actor=membership["actor"]
+        path=path.replace("/browser-api/", "/api/", 1)
+    elif path.startswith("/api/"):
+        actor=env.get("HTTP_X_INSPECTOR","")
+        if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}",actor):
+            raise Problem(401,"需要认证。")
+        with store.database() as db:
+            membership=db.execute("SELECT site,officer FROM memberships WHERE actor=%s",(actor,)).fetchone()
+        if membership is None: raise Problem(403,"该账号尚未分配项目。")
+    else:
+        raise Problem(404,"未找到。")
     store.site.set(membership["site"])
     officer=membership["officer"]
     if method=="GET":
-        if path in STATIC:
-            name,kind=STATIC[path]
-            return 200,(ROOT/"app/web"/name).read_bytes(),kind
         if path=="/api/config":
             return 200,dict(user=actor,site=membership["site"],officer=officer,scenes=SCENES,types={c:v[0] for c,v in RULES.items()} if officer else {}),None
         if path=="/api/orders":
@@ -91,9 +123,6 @@ def route(env):
                 return 200,evidence.read(row["digest"]),"image/jpeg"
             return 200,store.detail(key,actor,officer),None
     elif method=="POST":
-        # Browsers cannot attach this header cross-origin without an approved preflight.
-        if env.get("HTTP_X_INSPECTION_REQUEST")!="1" or env.get("HTTP_SEC_FETCH_SITE")=="cross-site":
-            raise Problem(403,"请求来源无效。")
         if path=="/api/analyze":
             idem=env.get("HTTP_IDEMPOTENCY_KEY","")
             if not re.fullmatch(r"[0-9a-f-]{36}",idem):
@@ -142,8 +171,9 @@ def route(env):
 
 def application(env,start_response):
     request_id=uuid.uuid4().hex
+    response_headers=[]
     try:
-        status,body,kind=route(env)
+        status,body,kind=route(env,response_headers)
     except Problem as e:
         status,body,kind=e.status,{"error":str(e)},None
     except (psycopg.OperationalError, PoolTimeout, BotoCoreError, ClientError):
@@ -158,6 +188,7 @@ def application(env,start_response):
     headers=[("Content-Type",kind),("Content-Length",str(len(body))),("Cache-Control","no-store"),
              ("X-Request-ID",request_id),("X-Content-Type-Options","nosniff"),
              ("Content-Security-Policy","default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")]
+    headers.extend(response_headers)
     if status in (429,503): headers.append(("Retry-After","60"))
     start_response(f"{status} {HTTPStatus(status).phrase}",headers)
     return [body]

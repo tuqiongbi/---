@@ -2,7 +2,8 @@ const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let config = {}, photo = '', current, busy = false, submissionKey, poll, activeTab;
 async function api(path, body, headers={}) {
-  const res = await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Inspection-Request':'1',...headers},body:JSON.stringify(body)});
+  const res = await fetch('/browser-api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Inspection-Request':'1',...headers},body:JSON.stringify(body)});
+  if (res.status===401) { location.replace('/'); throw Error('登录已过期。'); }
   const data = await res.json();
   if (!res.ok) throw Error(data.error || '请求失败');
   return data;
@@ -41,7 +42,7 @@ function watchOrder(id, delay=4000) {
   },delay+Math.random()*500);
 }
 async function openOrder(id) {
-  current=await api('orders/'+id); photo='';$('run').disabled=true;tab('inspect');const photoUrl='/api/orders/'+id+'/photo';
+  current=await api('orders/'+id); photo='';$('run').disabled=true;tab('inspect');const photoUrl='/browser-api/orders/'+id+'/photo';
   if($('preview').firstElementChild?.getAttribute('src')!==photoUrl) preview(photoUrl);
   if(current.state!=='done'){
     $('result').textContent='记录 '+id+' · '+stateName(current.state);
@@ -72,7 +73,7 @@ async function openOrder(id) {
     $('result').append(log);
   }
   if(o.revision){
-    const link=document.createElement('a');link.href='/api/orders/'+id+'/proof/'+o.revision;
+    const link=document.createElement('a');link.href='/browser-api/orders/'+id+'/proof/'+o.revision;
     link.textContent='查看第 '+o.revision+' 次整改照片';link.target='_blank';link.rel='noopener';$('result').append(link);
     for(const note of [o.rectification_note,o.verification_note].filter(Boolean)){const p=document.createElement('p');p.textContent=note;$('result').append(p);}
   }
@@ -132,3 +133,17 @@ task(async()=>{config=await api('config');$('model').textContent=config.site+' �
   document.querySelector('#orders h1').textContent=title;
   $('result').textContent=config.officer?'打开项目工单，对照原图复核 AI 建议。':'上传后可随时在我的上报查看受理进度和复核结论。';
   tab('inspect');});
+
+$('logout').onclick = async () => {
+  const button = $('logout');
+  button.disabled = true;
+  try {
+    const response = await fetch('/session/logout', {method:'POST',headers:{'X-Inspection-Request':'1'}});
+    if (!response.ok) throw Error('退出未完成，请重试。');
+    clearTimeout(poll);
+    accountChanged();
+  } catch (error) {
+    $('message').textContent = error.message;
+    button.disabled = false;
+  }
+};

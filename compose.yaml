@@ -79,7 +79,7 @@ services:
     secrets: [users, tls_cert, tls_key, gateway_key]
     networks: [edge]
     healthcheck:
-      test: [CMD, wget, -q, --no-check-certificate, -O, /dev/null, "https://127.0.0.1:8443/gateway-health"]
+      test: [CMD, wget, -q, --no-check-certificate, -O, /dev/null, "https://127.0.0.1:8443/"]
       interval: 5s
       timeout: 3s
       retries: 6

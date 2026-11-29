@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 · 随手拍</title>
+<link rel="stylesheet" href="/style.css">
+<header><b>随手拍 <small>施工巡查</small></b></header>
+<main class="signin">
+  <article>
+    <h1>账号登录</h1>
+    <form id="login" method="post">
+      <label>用户名<input id="username" autocomplete="username" required maxlength="80" autocapitalize="none" spellcheck="false" autofocus></label>
+      <label>密码<input id="password" type="password" autocomplete="current-password" required></label>
+      <button type="submit" class="primary">登录</button>
+      <p id="message" role="status"></p>
+    </form>
+  </article>
+</main>
+<script src="/account.js"></script><script src="/login.js"></script>
+</html>
