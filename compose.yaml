@@ -87,8 +87,9 @@ services:
     restart: unless-stopped
   api:
     <<: *app
-    networks: [edge,data]
+    networks: [edge,data,speech-net]
     depends_on: *ready
+    command: [gunicorn, --bind, "0.0.0.0:8765", --workers, "2", --threads, "4", --timeout, "35", app.server:application]
     environment: {<<: *env, GATEWAY_KEY_FILE: /run/secrets/gateway_key, QUEUE_LIMIT: "${QUEUE_LIMIT:-100}", STAGING_LIMIT: "${STAGING_LIMIT:-500}", HOURLY_UPLOAD_LIMIT: "${HOURLY_UPLOAD_LIMIT:-30}"}
     secrets: [db_password,s3_access,s3_secret,gateway_key]
     healthcheck:
@@ -96,6 +97,17 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+  speech:
+    <<: *app
+    networks: [speech-net]
+    volumes: ["./runtime/speech/vosk-model-small-cn-0.22:/models/mandarin:ro"]
+    environment: {OPENBLAS_NUM_THREADS: "1", OMP_NUM_THREADS: "1"}
+    command: [gunicorn, --bind, "0.0.0.0:8770", --workers, "1", --threads, "2", --preload, --timeout, "35", app.speech:application]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8770/readyz',timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
   archiver:
     <<: *app
     depends_on: *ready
@@ -128,6 +140,7 @@ services:
     networks: [inference]
     restart: unless-stopped
 networks:
+  speech-net: {internal: true}
   data: {internal: true}
   edge: {}
   inference: {}

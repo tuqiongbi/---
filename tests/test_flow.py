@@ -89,6 +89,51 @@ class Flow(unittest.TestCase):
         result=b"".join(server.application(env,capture))
         return status[0],result
 
+    def test_upload_notes_regions_and_idempotency(self):
+        ctx={"note":"  左侧人员头部  ","regions":[[200,100,480,650]]}
+        body={"photo":self.photo,"context":ctx}
+        status,response=self.http("POST","/api/analyze",body=body)
+        self.assertEqual(status,202)
+        key=json.loads(response)["id"]
+        self.assertEqual(json.loads(self.http("POST","/api/analyze",body=body)[1])["id"],key)
+        for user in ("alice","officer"):
+            record=json.loads(self.http("GET","/api/orders/"+key,user=user)[1])
+            self.assertEqual(record["upload_context"],{"note":"左侧人员头部","regions":ctx["regions"]})
+        for user in ("bob","other"):
+            self.assertEqual(self.http("GET","/api/orders/"+key,user=user)[0],404)
+        self.assertEqual(self.http("POST","/api/analyze",body={"photo":self.photo})[0],409)
+        for context in ({"regions":[[0,1,1001,500]]},{"regions":[[True,0,300,900]]},
+                        {"regions":[[400,200,100,500]]},{"regions":[[0,0,85,85]]*9},
+                        {"note":"a"*1001},{"note":"a"+chr(0)},{"unexpected":"x"}):
+            self.assertEqual(self.http("POST","/api/analyze",body={"photo":self.photo,"context":context})[0],400)
+        with store.database() as db:
+            row=db.execute("SELECT count(*) AS n FROM evidence").fetchone()
+            self.assertEqual(row["n"],1)
+
+    def test_optional_hints_and_independent_review(self):
+        class Capture:
+            def __init__(self):
+                self.calls=0
+                self.prompts=[]
+            def ask(self,photo,prompt,reviewer=False,verdict=False):
+                self.calls+=1
+                self.prompts.append(prompt)
+                if verdict: return dict(items=[],reason="已复看",needs_human=False,**{"pass":True})
+                return {"items":[]}
+        c=Capture()
+        ctx={"note":"圈内头部","regions":[[0,0,250,500]]}
+        result=analyze(self.photo,client=c,context=ctx)
+        self.assertEqual(result["ai_outcome"],"未发现隐患")
+        self.assertIn("圈内头部",c.prompts[0])
+        self.assertIn("[0,0,250,500]",c.prompts[0])
+        self.assertNotIn("圈内头部",c.prompts[1])
+        self.assertIn("圈内头部",c.prompts[2])
+
+    def test_speech_auth_and_encoding(self):
+        self.assertEqual(self.http("POST","/browser-api/transcribe",body={})[0],401)
+        self.assertEqual(self.http("POST","/api/transcribe",body={},csrf="")[0],403)
+        self.assertEqual(self.http("POST","/api/transcribe",body={})[0],415)
+
     def test_browser_logout_and_switch(self):
         self.assertIn("账号登录", self.http("GET", "/")[1].decode())
         self.assertEqual(self.http("GET", "/browser-api/config")[0], 401)

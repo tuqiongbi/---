@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS rectifications (
     PRIMARY KEY(job,revision)
 );
 
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS upload_context jsonb NOT NULL DEFAULT '{}'::jsonb;
+
 -- Assign fresh queue positions from the same sequence as historical job positions.
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS todo_order bigint;
 CREATE TABLE IF NOT EXISTS inbox_clock (

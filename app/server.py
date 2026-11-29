@@ -13,13 +13,15 @@ import uuid
 from http import HTTPStatus
 from urllib.parse import parse_qs
 
-from . import sessions, store
+from . import sessions, store, speech_client
 from .images import clean_photo
 from .knowledge import ROOT, RULES, SCENES, answer, passage_answer
 from .store import Problem
 
 LOG=logging.getLogger("gunicorn.error")
 STATIC={"/login.js":("login.js","text/javascript"),"/account.js":("account.js","text/javascript"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
+for name in ("capture.js","microphone.js","annotations.js"):
+    STATIC["/"+name]=(name,"text/javascript")
 KEY=r"([a-f0-9]{12}|[a-f0-9]{32})"
 
 def payload(env,limit):
@@ -134,6 +136,8 @@ def route(env, response_headers):
                 return 200,evidence.read(row["digest"]),"image/jpeg"
             return 200,store.detail(key,actor,officer),None
     elif method=="POST":
+        if path=="/api/transcribe":
+            return 200,{"text":speech_client.transcribe(env)},None
         if path=="/api/analyze":
             idem=env.get("HTTP_IDEMPOTENCY_KEY","")
             if not re.fullmatch(r"[0-9a-f-]{36}",idem):
@@ -143,7 +147,7 @@ def route(env, response_headers):
                 photo=clean_photo(data.get("photo"))
             except ValueError as e:
                 raise Problem(400,str(e))
-            return 202,dict(id=store.enqueue(actor,idem,photo)),None
+            return 202,dict(id=store.enqueue(actor,idem,photo,data.get("context"))),None
         if path=="/api/question":
             data=payload(env,8192)
             q=data.get("question")

@@ -24,10 +24,10 @@ def validate():
 
 def execute(key,token):
     with store.database() as db:
-        row=db.execute("SELECT digest FROM jobs WHERE id=%s AND lease=%s AND state='running'",(key,token)).fetchone()
+        row=db.execute("SELECT digest,upload_context FROM jobs WHERE id=%s AND lease=%s AND state='running'",(key,token)).fetchone()
     if not row: return
     try:
-        result=analyze("data:image/jpeg;base64,"+base64.b64encode(evidence.read(row["digest"])).decode())
+        result=analyze("data:image/jpeg;base64,"+base64.b64encode(evidence.read(row["digest"])).decode(),context=row["upload_context"])
     except ModelError as e:
         LOG.warning("model failure job=%s retryable=%s",key,e.retryable)
         store.finish(key,token,retry=e.retryable)

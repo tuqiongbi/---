@@ -2,3 +2,4 @@ gunicorn==27.0.1
 Pillow==13.0.0
 psycopg[binary,pool]==3.2.9
 boto3==1.38.46
+vosk==0.3.45

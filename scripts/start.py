@@ -9,6 +9,7 @@ import time
 
 from build_image import build
 from local_setup import setup
+from speech_model import ensure_speech_model
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ["docker", "compose"]
@@ -51,6 +52,7 @@ def start():
         if volume in output(["docker", "volume", "ls", "--format", "{{.Name}}"]).splitlines():
             raise SystemExit("已有数据库卷，但此目录缺少配套 secrets。请在原工作目录启动，或恢复相应 secrets。")
     setup(ROOT)
+    ensure_speech_model(ROOT)
     build()
     ensure_models(config["services"]["worker"]["environment"])
     subprocess.run(COMPOSE + ["up", "--no-build", "-d", "--wait"], check=True)

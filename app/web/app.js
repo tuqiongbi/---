@@ -19,6 +19,7 @@ async function task(fn, progress='') {
 let listVersion=0;
 function tab(id) {
   listVersion++;
+  if (activeTab==='inspect' && id!=='inspect') cancelVoice();
   activeTab=id;clearTimeout(poll);
   for(const name of ['inspect','orders','rectifications','detail','qa']) $(name).hidden=name!==id;
   document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===(id==='detail'?originTab:id)));
@@ -26,8 +27,33 @@ function tab(id) {
 function refs(rows) {
   return rows?.length ? '<details><summary>依据条款 · '+rows.length+'</summary>'+rows.map(r=>'<p><b>'+esc(r.file)+' '+esc(r.ref)+'</b><br>'+esc(r.text)+'</p>').join('')+'</details>' : '';
 }
-function preview(src, target='preview') {
-  const img=new Image();img.alt='巡查现场照片';img.src=src;$(target).replaceChildren(img);
+let markedRegions=[], recording=false;
+const cancelVoice=installMicrophone($('speak'),$('voice-status'),$('field-note'),active=>{
+  recording=active;$('run').disabled=active || !photo;
+});
+function draftChanged(){if(photo)submissionKey=crypto.randomUUID();}
+$('field-note').addEventListener('input',draftChanged);
+function clearDraft(){
+  cancelVoice();photo='';markedRegions=[];submissionKey=undefined;
+  $('field-note').value='';if(!$('speak').disabled)$('voice-status').textContent='';
+  $('upload-notes').hidden=true;$('run').disabled=true;
+  $('preview').textContent='选择一张现场照片';
+}
+function originalPhoto(id,context={}){
+  const regions=context.regions||[], note=context.note||'';
+  const {frame,svg}=photoOverlay('/browser-api/orders/'+id+'/photo','上报原图');
+  drawRegions(svg,regions);
+  $('original').replaceChildren(frame);
+  const toggle=$('show-regions');
+  toggle.hidden=!regions.length;
+  const show=visible=>{
+    svg.classList.toggle('no-marks',!visible);
+    toggle.setAttribute('aria-pressed',String(visible));
+    toggle.textContent=(visible?'隐藏':'显示')+'圈定区域（'+regions.length+'）';
+  };
+  show(true);toggle.onclick=()=>show(toggle.getAttribute('aria-pressed')!=='true');
+  $('original-note').hidden=!note;
+  $('original-note').textContent='巡查员现场说明：'+note;
 }
 function watchOrder(id, delay=4000) {
   const watching=()=>activeTab==='detail' && current?.id===id;
@@ -56,7 +82,7 @@ async function openOrder(id, source=originTab) {
   tab('detail');
   $('detail-title').textContent=source==='rectifications'&&!config.officer?'整改工单详情':(config.officer?'安全员复核':'上报详情');
   $('back').textContent='返回'+(source==='rectifications'?$('inbox-title').textContent:config.officer?'项目工单':'已上传');
-  preview('/browser-api/orders/'+id+'/photo','original');
+  originalPhoto(id,current.upload_context);
   if(current.state!=='done'){
     $('result').textContent='记录 '+id+' · '+stateName(current.state);
     if(current.state!=='failed') watchOrder(id);
@@ -156,13 +182,16 @@ function addFollowup(o){
 for(const id of ['file','camera']) $(id).onchange=()=>task(async()=>{
   const file=$(id).files[0]; if(!file)return;
   if(file.size>11_000_000) throw Error('请选择小于 11 MB 的照片。');
-  clearTimeout(poll); submissionKey=crypto.randomUUID();
-  photo=await readPhoto(file);
-  preview(photo);$('receipt').textContent='照片已就绪。';$('run').disabled=false;$(id).value='';
+  const value=await readPhoto(file);
+  clearTimeout(poll);clearDraft();photo=value;submissionKey=crypto.randomUUID();
+  makeRegionEditor($('preview'),photo,regions=>{markedRegions=regions;draftChanged();});
+  $('upload-notes').hidden=false;$('receipt').textContent='照片已就绪。';$('run').disabled=false;$(id).value='';
 });
 $('run').onclick=()=>task(async()=>{
-  const o=await api('analyze',{photo},{'Idempotency-Key':submissionKey});
-  photo='';$('run').disabled=true;$('preview').textContent='选择一张现场照片';
+  if(recording)return;
+  const context={note:$('field-note').value,regions:markedRegions};
+  const o=await api('analyze',{photo,context},{'Idempotency-Key':submissionKey});
+  clearDraft();
   const link=document.createElement('button');link.textContent='查看本次上报';link.onclick=()=>task(()=>openOrder(o.id,'orders'));
   $('receipt').replaceChildren('上报成功 · '+o.id+' ',link);
 },'正在提交照片…');
@@ -232,7 +261,9 @@ task(async()=>{config=await api('config');$('model').textContent=config.site+' �
   setInterval(pollPending,20000);
 });
 
+window.addEventListener('pagehide',cancelVoice);
 $('logout').onclick = async () => {
+  cancelVoice();
   const button = $('logout');
   button.disabled = true;
   try {

@@ -41,15 +41,38 @@ def stage_photo(db,digest,raw):
             raise Problem(503,"照片归档积压，请稍后提交。")
         evidence.stage(db,digest,raw)
 
-def enqueue(actor, idem, photo):
+def upload_context(value):
+    if value is None:
+        return {}
+    if not isinstance(value,dict) or set(value)-{"note","regions"}:
+        raise Problem(400,"上报补充信息格式无效。")
+    note=value.get("note","")
+    regions=value.get("regions",[])
+    if not isinstance(note,str) or len(note)>1000 or any((ord(c)<32 and c not in "\r\n\t") or 0xD800<=ord(c)<=0xDFFF for c in note):
+        raise Problem(400,"现场说明限 1000 字。")
+    if not isinstance(regions,list) or len(regions)>8:
+        raise Problem(400,"每张照片最多圈定 8 处。")
+    for box in regions:
+        if (not isinstance(box,list) or len(box)!=4
+                or any(type(n) is not int or not 0<=n<=1000 for n in box)
+                or box[2]-box[0]<10 or box[3]-box[1]<10):
+            raise Problem(400,"圈定范围无效，请重新圈定。")
+    result={}
+    if note.strip(): result["note"]=note.strip()
+    if regions: result["regions"]=regions
+    return result
+
+
+def enqueue(actor, idem, photo, context=None):
+    context=upload_context(context)
     digest,raw = evidence.content(photo)
     with database(True) as db:
         # Bound global admissions; no model or object storage I/O under this short lock.
         db.execute("SELECT pg_advisory_xact_lock(719332)")
-        previous = db.execute("SELECT id,digest FROM jobs WHERE site=%s AND actor=%s AND idem=%s",(site.get(),actor,idem)).fetchone()
+        previous = db.execute("SELECT id,digest,upload_context FROM jobs WHERE site=%s AND actor=%s AND idem=%s",(site.get(),actor,idem)).fetchone()
         if previous:
-            if previous["digest"] != digest:
-                raise Problem(409,"同一提交编号已用于其他照片。")
+            if previous["digest"] != digest or previous["upload_context"] != context:
+                raise Problem(409,"此提交编号已用于内容不同的上报。")
             return previous["id"]
         count = db.execute("SELECT count(*) AS n FROM jobs WHERE actor=%s AND created>extract(epoch from now())-3600",(actor,)).fetchone()["n"]
         if count >= int(os.getenv("HOURLY_UPLOAD_LIMIT","30")):
@@ -58,8 +81,8 @@ def enqueue(actor, idem, photo):
             raise Problem(503,"识别队列已满，请稍后提交。")
         key = uuid.uuid4().hex
         stage_photo(db,digest,raw)
-        db.execute("""INSERT INTO jobs(id,site,actor,idem,digest,state)
-                      VALUES(%s,%s,%s,%s,%s,'queued')""",(key,site.get(),actor,idem,digest))
+        db.execute("""INSERT INTO jobs(id,site,actor,idem,digest,state,upload_context)
+                      VALUES(%s,%s,%s,%s,%s,'queued',%s)""",(key,site.get(),actor,idem,digest,json.dumps(context,ensure_ascii=False)))
         event(db,key,"submitted",actor)
         return key
 
@@ -116,8 +139,8 @@ def review_status(report):
 def detail(key,actor,officer):
     with database() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        row=lookup(db,key,actor,officer,"id,actor,created,state,report,inspection_ai_outcome(report) AS inferred_outcome")
-        view=dict(id=key,actor=row["actor"],state=row["state"],
+        row=lookup(db,key,actor,officer,"id,actor,created,state,upload_context,report,inspection_ai_outcome(report) AS inferred_outcome")
+        view=dict(id=key,actor=row["actor"],state=row["state"],upload_context=row["upload_context"],
                   created=datetime.fromtimestamp(row["created"],timezone.utc).isoformat())
         report=dict(row["report"] or {})
         if not report:

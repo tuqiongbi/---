@@ -4,11 +4,16 @@
 <header><b>随手拍 <small>施工巡查</small></b><nav aria-label="工作台">
 <button data-tab="inspect">上传照片</button><button data-tab="orders">已上传</button><button data-tab="rectifications" hidden><span id="inbox-label">整改工单</span> <span id="badge" class="badge" hidden></span></button><button data-tab="qa">规范问答</button><button id="logout" type="button">退出登录</button></nav></header>
 <main><p id="model" class="identity"></p>
-<section id="inspect"><h1>上传现场照片</h1><article class="upload-card"><figure id="preview">选择一张现场照片</figure><div class="upload-controls"><label class="upload">选择照片<input id="file" type="file" accept="image/jpeg,image/png,image/webp"></label><label class="upload">拍照<input id="camera" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><button id="run" class="primary" disabled>提交上报</button></div><p id="receipt">支持 JPG、PNG、WebP，单张小于 11 MB。</p></article></section>
+<section id="inspect"><h1>上传现场照片</h1><article class="upload-card"><figure id="preview">选择一张现场照片</figure><div class="upload-controls"><label class="upload">选择照片<input id="file" type="file" accept="image/jpeg,image/png,image/webp"></label><label class="upload">拍照<input id="camera" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label></div>
+<div id="upload-notes" hidden>
+<div class="region-tools"><button type="button" id="mark-region" aria-pressed="false">圈定隐患</button><button type="button" id="undo-region" disabled>撤销上一处</button><span id="region-count" role="status"></span></div>
+<label for="field-note">现场说明（选填）</label><textarea id="field-note" maxlength="1000" placeholder="描述可见情况或提醒安全员查看的位置"></textarea>
+<div class="voice-tools"><button type="button" id="speak" aria-pressed="false">语音输入</button><span id="voice-status" role="status"></span></div>
+</div><button id="run" class="primary" disabled>提交上报</button><p id="receipt">支持 JPG、PNG、WebP，单张小于 11 MB。</p></article></section>
 <section id="orders" hidden><h1>已上传</h1><article id="list" class="records"></article></section>
 <section id="rectifications" hidden><h1 id="inbox-title">整改工单</h1><label id="inbox-filter" hidden>显示 <select id="rect-filter"><option value="all">全部整改工单</option><option value="pending">待我整改</option></select></label><article id="rect-list" class="records"></article></section>
-<section id="detail" hidden><button id="back" type="button"></button><h1 id="detail-title"></h1><div class="layout"><article><h2>现场照片</h2><figure id="original"></figure></article><article id="result"></article></div></section>
+<section id="detail" hidden><button id="back" type="button"></button><h1 id="detail-title"></h1><div class="layout"><article><h2>现场照片</h2><figure id="original"></figure><button type="button" id="show-regions" hidden></button><p id="original-note" class="original-note" hidden></p></article><article id="result"></article></div></section>
 <section id="qa" hidden><h1>规范问答</h1><article><form><label for="question">查询题目提供的三份施工规范</label><select id="query-mode" aria-label="查询方式"><option value="policy">业务规则问答</option><option value="sources">检索规范原文</option></select><textarea id="question" required maxlength="1000" placeholder="例如：道路施工人员未穿反光背心，多久内要整改？"></textarea><button class="primary">查询条款</button></form><div id="answer"></div></article></section>
 <p role="status" id="message"></p></main>
 <aside id="notice" hidden aria-label="整改提醒"><strong id="notice-title">整改提醒</strong><p id="notice-text" role="status"></p><button id="see-rect">查看整改工单</button><button id="dismiss" aria-label="关闭提醒">关闭</button></aside>
-<script src="/account.js"></script><script src="/app.js"></script></html>
+<script src="/account.js"></script><script src="/annotations.js"></script><script src="/microphone.js"></script><script src="/app.js"></script></html>
