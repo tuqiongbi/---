@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from app import ops, server, sessions, store, evidence
+from app import ops, server, sessions, store, evidence, feedback
 from app.db import pool
 from psycopg import sql
 from deploy.sync_memberships import synchronize
@@ -199,6 +199,93 @@ class Flow(unittest.TestCase):
         self.assertEqual(store.pending_rectifications("alice")["pending"],53)
         self.assertEqual(store.pending_rectifications("bob")["pending"],0)
         self.assertEqual(self.http("GET","/api/rectifications",query="before=bad")[0],400)
+
+    def test_role_inboxes_and_three_returns(self):
+        def get(path,user):
+            status,data=self.http("GET","/api/"+path,user)
+            self.assertEqual(status,200)
+            return json.loads(data)
+        def finish(actor,report):
+            store.site.set("A")
+            key=store.enqueue(actor,str(uuid.uuid4()),self.photo)
+            job,lease=store.claim()
+            store.finish(job,lease,{"items":[],"history":[],"calls":3,"seconds":1,**report})
+            return key
+        key=finish("alice",{"ai_outcome":"需要人工介入"})
+        finding=grade(dict(code="P01",position="左侧",evidence="头部裸露",scenes=[],uncertain=False))
+        positive=finish("bob",{"items":[finding]})
+        clean=finish("bob",{})
+        self.assertEqual(self.http("GET","/api/review-tasks","alice")[0],403)
+        self.assertEqual(self.http("GET","/api/review-tasks/pending","alice")[0],403)
+        self.assertEqual(get("review-tasks","other")["rows"],[])
+        initial=get("review-tasks","officer")["rows"]
+        self.assertEqual({r["id"]:r["reason"] for r in initial},{positive:"有问题",key:"需要人工介入"})
+        self.assertIn(clean,{r["id"] for r in get("orders","officer")["rows"]})
+        store.confirm(key,"officer",[],[finding],"首次整改意见")
+        for revision in range(1,5):
+            previous=get("rectifications/pending","alice")
+            self.assertEqual(previous["pending"],1)
+            store.rectify(key,"alice",False,revision-1,"提交 "+str(revision),self.photo)
+            self.assertEqual(get("review-tasks","officer")["rows"][0]["reason"],"整改待复核")
+            self.assertEqual(get("review-tasks/pending","officer")["pending"],2)
+            self.assertEqual(get("rectifications/pending","alice")["pending"],0)
+            store.verify(key,"officer",revision,revision==4,"意见 "+str(revision))
+            self.assertEqual(get("review-tasks/pending","officer")["pending"],1)
+            now=get("rectifications/pending","alice")
+            if revision<4:
+                self.assertEqual(now["pending"],previous["pending"])
+                self.assertGreater(now["arrivals"],previous["arrivals"])
+                rows=store.inbox_rows("alice",2**63-1,pending_only=True)["rows"]
+                self.assertEqual((len(rows),rows[0]["verification_note"]),(1,"意见 "+str(revision)))
+            else:
+                self.assertEqual(now["pending"],0)
+            stale=self.http("POST","/api/verify/"+key,"officer",
+                            {"approved":False,"revision":revision,"note":"过期操作"})
+            self.assertEqual(stale[0],409)
+        for user in ("alice","officer"):
+            rounds=get("orders/"+key,user)["rounds"]
+            self.assertEqual([(r["revision"],r["reviewed"]["note"]) for r in rounds],
+                             [(r,"意见 "+str(r)) for r in range(1,5)])
+            self.assertEqual(get("orders/"+key,user)["status"],"已闭环")
+        self.assertEqual(self.http("GET","/api/orders/"+key+"/proof/2","bob")[0],404)
+
+    def test_feedback_snapshot_and_conflicting_labels(self):
+        from zipfile import ZipFile
+        def confirm(actor,additions):
+            key=store.enqueue(actor,str(uuid.uuid4()),self.photo)
+            _,lease=store.claim()
+            store.finish(key,lease,dict(items=[],history=[],calls=3,seconds=1,model="base"))
+            store.confirm(key,"officer",[],additions)
+            return key
+        def dataset(site):
+            output=io.BytesIO()
+            meta=feedback.export(site,output)
+            with ZipFile(output) as z:
+                return meta,[json.loads(row) for row in z.read("labels.jsonl").splitlines()]
+        finding=dict(code="P01",position="左侧",evidence="头部裸露",scenes=[])
+        key=confirm("alice",[finding])
+        confirm("bob",[finding])
+        store.rectify(key,"alice",False,0,"整改人提交的文本",self.photo)
+        store.verify(key,"officer",1,False,"只属于工单的复核意见")
+        _,rows=dataset("A")
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["corrections"],["漏检"])
+        self.assertNotIn("actor",rows[0])
+        self.assertEqual(rows[0]["items"],[dict(finding,uncertain=False)])
+        self.assertEqual(dataset("B")[1],[])
+        confirm("alice",[])
+        meta,rows=dataset("A")
+        self.assertEqual(rows,[])
+        self.assertEqual(meta["counts"]["conflicting_photos"],1)
+
+    def test_structured_manual_outcome_even_for_empty_items(self):
+        class Reviewer:
+            calls=0
+            def ask(self,photo,prompt,reviewer=False,verdict=False):
+                self.calls+=1
+                return dict(items=[],**{"pass":True},reason="需核对遮挡",needs_human=True) if verdict else {"items":[]}
+        result=analyze(self.photo,client=Reviewer())
+        self.assertEqual((result["calls"],result["ai_outcome"],result["items"]),(3,"需要人工介入",[]))
 
     def test_process_race_and_recovery(self):
         with multiprocessing.get_context("spawn").Pool(4) as pool:

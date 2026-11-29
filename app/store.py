@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from .db import database, init
 from . import evidence
+from .feedback import correction_types
 from .knowledge import RULES, SCENES, grade, summary
 
 site = ContextVar("inspection_site")
@@ -18,6 +19,18 @@ class Problem(Exception):
 def event(db, job, name, actor, details=None):
     db.execute("INSERT INTO audit(job,event,actor,at,details) VALUES(%s,%s,%s,%s,%s)",
                (job,name,actor,int(time.time()),json.dumps(details, ensure_ascii=False)))
+
+def update_inboxes(db,key,*,officer=None,inspector=None):
+    # One transaction with the workflow change. All writers take the shared
+    # officer clock before the private inspector clock.
+    row=db.execute("""UPDATE jobs SET todo_order=nextval(pg_get_serial_sequence('jobs','seq'))
+                      WHERE id=%s RETURNING site,actor""",(key,)).fetchone()
+    for recipient,arrival in (("",officer),(row["actor"],inspector)):
+        if arrival is not None:
+            db.execute("""INSERT INTO inbox_clock(site,recipient,version,arrivals) VALUES (%s,%s,1,%s)
+                ON CONFLICT(site,recipient) DO UPDATE SET version=inbox_clock.version+1,
+                arrivals=inbox_clock.arrivals+excluded.arrivals""",(row["site"],recipient,int(arrival)))
+
 
 def stage_photo(db,digest,raw):
     # Both uploads and corrections respect the same database staging ceiling.
@@ -82,6 +95,8 @@ def finish(key, token, report=None, retry=False):
             report.update(summary(report["items"]),status="待确认")
         db.execute("UPDATE jobs SET state=%s,available=%s,lease=NULL,report=%s WHERE id=%s",
                    (state,int(time.time())+15*row["attempts"],json.dumps(report,ensure_ascii=False) if report is not None else None,key))
+        if report is not None and db.execute("SELECT 1 FROM officer_tasks WHERE id=%s",(key,)).fetchone():
+            update_inboxes(db,key,officer=True)
         event(db,key,state,"worker")
         return True
 
@@ -100,21 +115,35 @@ def review_status(report):
 
 def detail(key,actor,officer):
     with database() as db:
-        row=lookup(db,key,actor,officer,"id,actor,created,state,report")
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        row=lookup(db,key,actor,officer,"id,actor,created,state,report,inspection_ai_outcome(report) AS inferred_outcome")
         view=dict(id=key,actor=row["actor"],state=row["state"],
                   created=datetime.fromtimestamp(row["created"],timezone.utc).isoformat())
         report=dict(row["report"] or {})
         if not report:
             return view
         report["status"]=review_status(report)
+        if not officer and report["status"]=="待确认":
+            return dict(view,status="待确认")
+        trail=db.execute("""SELECT event,actor,at,details FROM audit WHERE job=%s
+            AND event IN ('confirmed','rectified','verified','returned') ORDER BY seq""",(key,)).fetchall()
+        rounds={}
+        for entry in trail:
+            info=entry["details"] or {}
+            revision=info.get("revision")
+            if not revision or entry["event"]=="confirmed":
+                continue
+            step=rounds.setdefault(revision,{"revision":revision})
+            side="submitted" if entry["event"]=="rectified" else "reviewed"
+            step[side]={"actor":entry["actor"],"at":entry["at"],"note":info.get("note"),"event":entry["event"]}
+        view["rounds"]=list(rounds.values())
         if not officer:
-            if report["status"]=="待确认":
-                return dict(view,status="待确认")
             published=("status","items","hours","owner","issued","deadline","confirmed_by","revision",
                        "rectification_note","verification_note","instruction")
             return dict(view,**{field:report[field] for field in published if field in report})
-        trail=db.execute("SELECT event,actor,at,details FROM audit WHERE job=%s AND event IN ('confirmed','rectified','verified','returned') ORDER BY seq",(key,))
-        return {**report,**view,"audit":[dict(r) for r in trail]}
+        if report["status"]=="待确认":
+            report["ai_outcome"]=row["inferred_outcome"]
+        return {**report,**view,"audit":trail}
 
 
 def listing(actor,officer,before):
@@ -125,21 +154,46 @@ def listing(actor,officer,before):
             FROM jobs WHERE seq<%s AND site=%s AND (actor=%s OR %s) ORDER BY seq DESC LIMIT 51""",(before,site.get(),actor,officer)).fetchall()
     return dict(rows=[dict(r) for r in rows[:50]],next=rows[49]["seq"] if len(rows)>50 else None)
 
-def pending_rectifications(actor):
+def inbox_summary(actor,officer=False):
+    if officer:
+        select="SELECT count(*) AS pending,max(position) AS newest FROM officer_tasks WHERE site=%s"
+        params=(site.get(),)
+    else:
+        select="""SELECT count(*) AS pending,max(coalesce(todo_order,seq)) AS newest FROM jobs
+            WHERE site=%s AND actor=%s AND report->>'issued' IS NOT NULL AND report->>'status'='待整改'"""
+        params=(site.get(),actor)
     with database() as db:
-        return db.execute("""SELECT count(*) AS pending, max(seq) AS newest
-            FROM jobs WHERE site=%s AND actor=%s AND report->>'issued' IS NOT NULL
-            AND report->>'status'='待整改'""",(site.get(),actor)).fetchone()
+        return db.execute("SELECT q.*, coalesce(c.version,0) AS version, coalesce(c.arrivals,0) AS arrivals "
+            "FROM ("+select+") q LEFT JOIN inbox_clock c ON c.site=%s AND c.recipient=%s",
+            (*params,site.get(),"" if officer else actor)).fetchone()
+
+
+def pending_rectifications(actor):
+    return inbox_summary(actor)
+
+
+def inbox_rows(actor,before,*,officer=False,pending_only=False):
+    if officer:
+        select="""SELECT id,created,position,status,revision,reason FROM officer_tasks
+                  WHERE site=%s AND position<%s ORDER BY position DESC LIMIT 51"""
+        params=(site.get(),before)
+    else:
+        select="""SELECT seq,id,state,created,coalesce(todo_order,seq) AS position,report->>'status' AS status,
+            report->>'deadline' AS deadline, report->>'instruction' AS instruction,
+            report->>'verification_note' AS verification_note,report->>'revision' AS revision
+            FROM jobs WHERE site=%s AND actor=%s AND coalesce(todo_order,seq)<%s AND report->>'issued' IS NOT NULL
+            AND report->>'status' IN ('待整改','待复核','已闭环')"""
+        if pending_only:
+            select+=" AND report->>'status'='待整改'"
+        select+=" ORDER BY position DESC LIMIT 51"
+        params=(site.get(),actor,before)
+    with database() as db:
+        rows=db.execute(select,params).fetchall()
+    return dict(rows=rows[:50],next=rows[49]["position"] if len(rows)>50 else None)
 
 
 def rectifications(actor,before):
-    with database() as db:
-        rows=db.execute("""SELECT seq,id,state,created,report->>'status' AS status,
-            report->>'deadline' AS deadline, report->>'instruction' AS instruction
-            FROM jobs WHERE site=%s AND actor=%s AND seq<%s AND report->>'issued' IS NOT NULL
-            AND report->>'status' IN ('待整改','待复核','已闭环')
-            ORDER BY seq DESC LIMIT 51""",(site.get(),actor,before)).fetchall()
-    return dict(rows=rows[:50],next=rows[49]["seq"] if len(rows)>50 else None)
+    return inbox_rows(actor,before)
 
 
 def confirm(key, actor, decisions, additions=(), instruction=None):
@@ -181,12 +235,14 @@ def confirm(key, actor, decisions, additions=(), instruction=None):
         now=datetime.now(timezone.utc)
         order.update(original_items=order["items"],decisions=decisions,items=accepted,
                      confirmed_by=actor,status="待整改" if accepted else "未发现隐患")
+        order["feedback_types"]=correction_types(order)
         for field in ("hours","owner"):
             order.pop(field,None)
         order.update(summary(accepted))
         if accepted:
             order.update(issued=now.isoformat(),deadline=(now+timedelta(hours=order["hours"])).isoformat())
         db.execute("UPDATE jobs SET report=%s WHERE id=%s",(json.dumps(order,ensure_ascii=False),key))
+        update_inboxes(db,key,officer=False,inspector=True if accepted else None)
         event(db,key,"confirmed",actor,dict(decisions=decisions,additions=list(additions),note=order.get("instruction")))
     return {"id":key}
 
@@ -203,6 +259,7 @@ def rectify(key, actor, officer, previous_revision, note, photo):
         order.pop("verification_note",None)
         order.update(revision=revision,status="待复核",rectification_note=note)
         db.execute("UPDATE jobs SET report=%s WHERE id=%s",(json.dumps(order,ensure_ascii=False),key))
+        update_inboxes(db,key,officer=True,inspector=False)
         event(db,key,"rectified",actor,dict(note=note,revision=revision))
     return {"id":key}
 
@@ -214,5 +271,6 @@ def verify(key,actor,revision,approved,note):
             raise Problem(409,"复核版本已变更。")
         order.update(status="已闭环" if approved else "待整改",verification_note=note)
         db.execute("UPDATE jobs SET report=%s WHERE id=%s",(json.dumps(order,ensure_ascii=False),key))
+        update_inboxes(db,key,officer=False,inspector=not approved)
         event(db,key,"verified" if approved else "returned",actor,dict(note=note,revision=revision))
     return {"id":key}

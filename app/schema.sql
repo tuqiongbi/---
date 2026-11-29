@@ -37,3 +37,31 @@ CREATE TABLE IF NOT EXISTS rectifications (
     job text REFERENCES jobs(id), revision integer, digest text NOT NULL REFERENCES evidence,
     PRIMARY KEY(job,revision)
 );
+
+-- Assign fresh queue positions from the same sequence as historical job positions.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS todo_order bigint;
+CREATE TABLE IF NOT EXISTS inbox_clock (
+    site text NOT NULL, recipient text NOT NULL, version bigint NOT NULL, arrivals bigint NOT NULL,
+    PRIMARY KEY(site,recipient)
+);
+CREATE OR REPLACE FUNCTION inspection_ai_outcome(r jsonb) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN r->>'ai_outcome' IN ('需要人工介入','有问题','未发现隐患') THEN r->>'ai_outcome'
+      WHEN r->'items' @> '[{"uncertain":true}]' OR r->'history'->-1->>'stage' IN ('审核异议','需要人工介入') THEN '需要人工介入'
+      WHEN jsonb_array_length(r->'items')>0 THEN '有问题' ELSE '未发现隐患' END
+$$;
+CREATE OR REPLACE VIEW officer_tasks AS
+    SELECT id,seq,site,created,coalesce(todo_order,seq) AS position,
+           report->>'status' AS status,report->>'revision' AS revision,
+           CASE WHEN report->>'status'='待复核' THEN '整改待复核' ELSE inspection_ai_outcome(report) END AS reason
+    FROM jobs WHERE state='done' AND (report->>'status'='待复核' OR
+        (report->>'confirmed_by' IS NULL AND report->>'status' IN ('待确认','未发现隐患')
+         AND inspection_ai_outcome(report) IN ('需要人工介入','有问题')));
+GRANT SELECT ON officer_tasks TO inspection;
+CREATE INDEX IF NOT EXISTS jobs_officer_inbox ON jobs(site,(coalesce(todo_order,seq)) DESC)
+    WHERE state='done' AND (report->>'status'='待复核' OR (report->>'confirmed_by' IS NULL AND
+      report->>'status' IN ('待确认','未发现隐患') AND inspection_ai_outcome(report) IN ('需要人工介入','有问题')));
+CREATE INDEX IF NOT EXISTS jobs_rectification_order ON jobs(site,actor,(coalesce(todo_order,seq)) DESC)
+    WHERE report->>'issued' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_confirmed_feedback ON jobs(site,digest,seq)
+    WHERE state='done' AND report->>'confirmed_by' IS NOT NULL;

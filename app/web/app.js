@@ -4,6 +4,7 @@ let config = {}, photo = '', current, busy = false, submissionKey, poll, activeT
 async function api(path, body, headers={}) {
   const res = await fetch('/browser-api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Inspection-Request':'1',...headers},body:JSON.stringify(body)});
   if (res.status===401) { location.replace('/'); throw Error('登录已过期。'); }
+  if(res.status===429)throw Error('操作较频繁，请稍后重试。');
   const data = await res.json();
   if (!res.ok) throw Error(data.error || '请求失败');
   return data;
@@ -15,7 +16,9 @@ async function task(fn, progress='') {
   catch (err) {$('message').textContent=err.message;}
   finally {busy=false;document.querySelector('main').inert=false;}
 }
+let listVersion=0;
 function tab(id) {
+  listVersion++;
   activeTab=id;clearTimeout(poll);
   for(const name of ['inspect','orders','rectifications','detail','qa']) $(name).hidden=name!==id;
   document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===(id==='detail'?originTab:id)));
@@ -51,8 +54,8 @@ async function openOrder(id, source=originTab) {
   current=await api('orders/'+id);
   originTab=source;
   tab('detail');
-  $('detail-title').textContent=source==='rectifications'?'整改工单详情':(config.officer?'安全员复核':'上报详情');
-  $('back').textContent='返回'+(source==='rectifications'?'整改工单':config.officer?'项目工单':'已上传');
+  $('detail-title').textContent=source==='rectifications'&&!config.officer?'整改工单详情':(config.officer?'安全员复核':'上报详情');
+  $('back').textContent='返回'+(source==='rectifications'?$('inbox-title').textContent:config.officer?'项目工单':'已上传');
   preview('/browser-api/orders/'+id+'/photo','original');
   if(current.state!=='done'){
     $('result').textContent='记录 '+id+' · '+stateName(current.state);
@@ -67,11 +70,12 @@ async function openOrder(id, source=originTab) {
   const cards=(o.items||[]).map((i,n)=>'<fieldset><legend>'+esc(i.code)+' · '+esc(i.name)+'</legend><b>'+esc(i.position)+'</b><p>'+esc(i.evidence)+'</p><p>'+esc(i.level)+'隐患 · '+esc(i.hours)+' 小时 · '+esc(i.scenes.join('、')||'一般场景')+'</p><p>'+esc(i.action)+'</p>'+refs(i.sources)+(editable?
     '<label>'+ (i.uncertain?'<strong class="tag">待人工确认</strong> ':'现场确认 ')+'<select id="decision'+n+'"><option value="">请选择</option><option>保留</option><option>排除</option></select></label><details><summary>核定场景</summary>'+config.scenes.map(s=>'<label class="scene"><input type="checkbox" name="scene'+n+'" value="'+esc(s)+'" '+(i.scenes.includes(s)?'checked':'')+'>'+esc(s)+'</label>').join('')+'</details>':'')+'</fieldset>').join('');
   const advice=o.instruction || [...new Set((o.items||[]).map(i=>i.action).filter(Boolean))].join('；');
-  $('result').innerHTML='<div class="order-head"><strong>'+esc(o.status)+'</strong><p class="serial">记录 '+esc(o.id)+'</p></div>'+
+  $('result').innerHTML='<div class="order-head"><strong>'+esc(editable?(o.ai_outcome||o.status):o.status)+'</strong><p class="serial">记录 '+esc(o.id)+'</p></div>'+
+    (o.status==='待整改' && o.revision && o.verification_note?'<h2>第 '+esc(o.revision)+' 轮退回意见</h2><p class="issued-note returned-note">'+esc(o.verification_note)+'</p>':'')+
     (o.issued?'<h2>下发整改意见</h2><p class="issued-note">'+esc(advice)+'</p><p>签发人 '+esc(o.confirmed_by)+'</p>':'')+
     (o.owner?'<p>'+esc(o.owner)+' · '+esc(o.deadline?deadlineText(o.deadline,o.status):'下发后 '+o.hours+' 小时内整改')+'</p>':'')+cards+
     (config.officer?'<details><summary>审核过程 · '+esc(o.calls)+' 次模型调用 · '+esc(o.seconds)+' 秒</summary>'+o.history.map(h=>'<p><b>'+esc(h.stage)+'</b> '+esc(h.reason||'')+'</p>'+(h.items||[]).map(i=>'<p>'+esc([i.code,i.position,i.evidence,...i.scenes].join(' · '))+'</p>').join('')).join('')+'</details>':'')+
-    (editable?((o.items.length?'':'<p>AI 未发现隐患，请对照照片复核。</p>')+'<section id="additions"></section><button id="add-finding">补录漏检隐患</button><label class="review-note" for="instruction">下发整改意见</label><textarea id="instruction" maxlength="1000" placeholder="写明现场需采取的措施和复核要求"></textarea><button class="primary" id="confirm">完成复核</button>'):'');
+    (editable?((o.items.length?'':(o.ai_outcome==='需要人工介入'?'<p>模型未给出可确认的条目，请对照原图标注。</p>':'<p>AI 未发现隐患，请对照照片复核。</p>'))+'<section id="additions"></section><button id="add-finding">补录漏检隐患</button><label class="review-note" for="instruction">下发整改意见</label><textarea id="instruction" maxlength="1000" placeholder="写明现场需采取的措施和复核要求"></textarea><button class="primary" id="confirm">完成复核</button>'):'');
   function updateDecision(){
     const issue=document.querySelector('.addition') || [...document.querySelectorAll('select[id^="decision"]')].some(d=>d.value==='保留');
     $('confirm').textContent=issue?'确认并下发整改工单':'完成复核';
@@ -88,16 +92,35 @@ async function openOrder(id, source=originTab) {
     box.innerHTML='<legend>人工补录</legend><label>隐患类型<select class="code">'+Object.entries(config.types).map(([k,v])=>'<option value="'+esc(k)+'">'+esc(k+' '+v)+'</option>').join('')+'</select></label> <label>照片中的位置<input class="position" maxlength="512"></label><label>可见证据<textarea class="evidence" maxlength="512"></textarea></label><details><summary>核定场景</summary>'+config.scenes.map(x=>'<label><input type="checkbox" value="'+esc(x)+'">'+esc(x)+'</label>').join('')+'</details><button type="button">移除此条</button>';
     box.querySelector('button').onclick=()=>{box.remove();updateDecision();};$('additions').append(box);updateDecision();
   };
-  if(o.audit?.length){
+  if(config.officer && o.feedback_types?.length){
+    const tag=document.createElement('p');tag.textContent='已记录人工纠错样本：'+o.feedback_types.join('、');$('result').append(tag);
+  }
+  if(config.officer && o.audit?.some(a=>a.event==='confirmed')){
     const log=document.createElement('details'), title=document.createElement('summary');
-    title.textContent='人工处理记录';log.append(title);
-    for(const a of o.audit){const row=document.createElement('p');row.textContent=[new Date(a.at*1000).toLocaleString(),a.actor,({confirmed:'确认',rectified:'提交整改',verified:'复核通过',returned:'退回'})[a.event],a.details?.note].filter(Boolean).join(' · ');log.append(row);}
+    title.textContent='签发记录';log.append(title);
+    for(const a of o.audit.filter(a=>a.event==='confirmed')){const row=document.createElement('p');row.textContent=[new Date(a.at*1000).toLocaleString(),a.actor,({confirmed:'确认',rectified:'提交整改',verified:'复核通过',returned:'退回'})[a.event],a.details?.note].filter(Boolean).join(' · ');log.append(row);}
     $('result').append(log);
   }
   if(o.revision){
-    const link=document.createElement('a');link.href='/browser-api/orders/'+id+'/proof/'+o.revision;
-    link.textContent='查看第 '+o.revision+' 次整改照片';link.target='_blank';link.rel='noopener';$('result').append(link);
-    for(const note of [o.rectification_note,o.verification_note].filter(Boolean)){const p=document.createElement('p');p.textContent=note;$('result').append(p);}
+    const history=document.createElement('div');
+    const heading=document.createElement('h2');heading.textContent='整改与复核记录';history.append(heading);
+    const rounds=o.rounds?.length?o.rounds:[{revision:o.revision,submitted:{note:o.rectification_note},
+      reviewed:o.verification_note?{note:o.verification_note,event:o.status==='已闭环'?'verified':'returned'}:null}];
+    for(const round of [...rounds].reverse()){
+      const section=document.createElement('details'), title=document.createElement('summary');
+      const verdict=round.reviewed?(round.reviewed.event==='returned'?'退回整改':'复核通过'):'待安全员复核';
+      title.textContent='第 '+round.revision+' 轮 · '+verdict;section.open=round.revision===o.revision;section.append(title);
+      for(const [label,entry] of [['整改说明',round.submitted],['复核意见',round.reviewed]]){
+        if(!entry)continue;
+        const line=document.createElement('p');
+        line.textContent=label+'：'+entry.note+' '+[entry.actor,entry.at?new Date(entry.at*1000).toLocaleString():''].filter(Boolean).join(' · ');
+        section.append(line);
+      }
+      const link=document.createElement('a');link.href='/browser-api/orders/'+id+'/proof/'+round.revision;
+      link.textContent='查看第 '+round.revision+' 轮整改照片';link.target='_blank';link.rel='noopener';section.append(link);
+      history.append(section);
+    }
+    $('result').append(history);
   }
   if((o.status==='待整改' && (source==='rectifications' || config.officer)) || (o.status==='待复核' && config.officer)) addFollowup(o);
   if(editable) $('confirm').onclick=()=>task(async()=>{
@@ -110,7 +133,7 @@ async function openOrder(id, source=originTab) {
     if(additions.some(i=>!i.position || !i.evidence))throw Error('请补全补录隐患的位置和可见证据。');
     const instruction=$('instruction').value.trim();
     if((additions.length || decisions.some(d=>d.result==='保留')) && !instruction) throw Error('请填写下发的整改意见。');
-    await api('confirm/'+id,{decisions,additions,instruction});await openOrder(id);
+    await api('confirm/'+id,{decisions,additions,instruction});await openOrder(id);await refreshPending();
   });
 }
 function readPhoto(file){
@@ -146,30 +169,41 @@ $('run').onclick=()=>task(async()=>{
 function stateName(state){return ({queued:'排队中',running:'识别审核中',failed:'识别失败，请联系管理员检查模型服务'})[state] || state;}
 async function page(view,before){
   const rect=view==='rectifications', list=$(rect?'rect-list':'list');
-  const data=await api((rect?'rectifications':'orders')+(before?'?before='+before:''));
+  const generation=++listVersion, params=new URLSearchParams();
+  if(before)params.set('before',before);
+  if(rect && !config.officer && $('rect-filter').value==='pending')params.set('pending','1');
+  const route=rect?(config.officer?'review-tasks':'rectifications'):'orders';
+  const data=await api(route+'?'+params);
+  if(generation!==listVersion || activeTab!==view)return;
   if(!before)list.replaceChildren();
-  if(!data.rows.length && !before)list.textContent=rect?'暂无已下发的整改工单。':'暂无巡查记录。';
+  if(!data.rows.length && !before)list.textContent=rect?(config.officer?'暂无需要处理的复核待办。':$('rect-filter').value==='pending'?'暂无待提交的整改。':'暂无已下发的整改工单。'):'暂无巡查记录。';
   for(const o of data.rows){
     const btn=document.createElement('button'), title=document.createElement('span'), meta=document.createElement('small');
     title.className='row-title';title.textContent=o.status||stateName(o.state);
-    if(rect && o.instruction)title.textContent+=' · '+o.instruction;
-    meta.textContent=(rect?deadlineText(o.deadline,o.status):new Date(o.created*1000).toLocaleString('zh-CN'))+' · '+o.id;
+    if(rect && config.officer)title.textContent=o.reason==='整改待复核'?'第 '+o.revision+' 轮整改待复核':o.reason;
+    if(rect && !config.officer && o.instruction){
+      const returned=o.status==='待整改' && o.revision && o.verification_note;
+      title.textContent+=returned?' · 第 '+o.revision+' 轮退回：'+o.verification_note:' · '+o.instruction;
+    }
+    meta.textContent=(rect&&!config.officer?deadlineText(o.deadline,o.status):new Date(o.created*1000).toLocaleString('zh-CN'))+' · '+o.id;
     if(rect && o.status==='待整改' && new Date(o.deadline)<=Date.now())meta.className='due-late';
     btn.append(title,meta);btn.onclick=()=>task(()=>openOrder(o.id,view));list.append(btn);
   }
   if(data.next){const more=document.createElement('button');more.textContent='加载更多';more.onclick=()=>task(async()=>{await page(view,data.next);more.remove();});list.append(more);}
 }
 async function refreshPending(){
-  if(config.officer!==false || document.hidden)return;
+  if(typeof config.officer!=='boolean' || document.hidden)return;
   if(pendingRequest)return pendingRequest;
   pendingRequest=(async()=>{
-    const data=await api('rectifications/pending');
+    const data=await api((config.officer?'review-tasks':'rectifications')+'/pending');
     $('badge').textContent=data.pending;$('badge').hidden=!data.pending;
-    $('notice-text').textContent='你有 '+data.pending+' 张工单待提交整改。';
-    if(data.pending && (!lastPending || data.pending>lastPending.pending || data.newest>lastPending.newest)){
+    $('notice-text').textContent='你有 '+data.pending+(config.officer?' 条复核待办。':' 张工单待提交整改。');
+    if(data.pending && (!lastPending || data.arrivals>lastPending.arrivals || data.pending>lastPending.pending)){
       $('notice').hidden=false;
     }else if(!data.pending)$('notice').hidden=true;
+    const changed=lastPending && lastPending.version!==data.version;
     lastPending=data;
+    if(changed && activeTab==='rectifications')await page('rectifications');
   })().finally(()=>pendingRequest=null);
   return pendingRequest;
 }
@@ -180,7 +214,8 @@ async function navigate(id){
 }
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>task(()=>navigate(b.dataset.tab)));
 $('back').onclick=()=>task(()=>navigate(originTab));
-$('see-rect').onclick=()=>task(()=>navigate('rectifications'));
+$('see-rect').onclick=()=>task(async()=>{$('rect-filter').value='pending';await navigate('rectifications');});
+$('rect-filter').onchange=()=>task(()=>page('rectifications'));
 $('dismiss').onclick=()=>$('notice').hidden=true;
 function pollPending(){refreshPending().catch(e=>{$('message').textContent=e.message;});}
 document.addEventListener('visibilitychange',pollPending);
@@ -189,9 +224,12 @@ task(async()=>{config=await api('config');$('model').textContent=config.site+' �
   const title=config.officer?'项目工单':'已上传';
   document.querySelector('[data-tab="orders"]').textContent=title;
   document.querySelector('#orders h1').textContent=title;
-  document.querySelector('[data-tab="rectifications"]').hidden=config.officer;
+  const inbox=config.officer?'复核待办':'整改工单';
+  $('inbox-title').textContent=inbox;$('inbox-label').textContent=inbox;$('see-rect').textContent='查看'+inbox;
+  $('notice-title').textContent=config.officer?'复核提醒':'整改提醒';$('notice').setAttribute('aria-label',$('notice-title').textContent);
+  $('inbox-filter').hidden=config.officer;document.querySelector('[data-tab="rectifications"]').hidden=false;
   await navigate(config.officer?'orders':'inspect');
-  if(!config.officer)setInterval(pollPending,20000);
+  setInterval(pollPending,20000);
 });
 
 $('logout').onclick = async () => {

@@ -97,14 +97,21 @@ def route(env, response_headers):
     if method=="GET":
         if path=="/api/config":
             return 200,dict(user=actor,site=membership["site"],officer=officer,scenes=SCENES,types={c:v[0] for c,v in RULES.items()} if officer else {}),None
+        if path in ("/api/review-tasks","/api/review-tasks/pending") and not officer:
+            raise Problem(403,"仅安全员可查看项目复核待办。")
+        if path=="/api/review-tasks/pending":
+            return 200,store.inbox_summary(actor,True),None
         if path=="/api/rectifications/pending":
             return 200,store.pending_rectifications(actor),None
-        if path in ("/api/orders","/api/rectifications"):
+        if path in ("/api/orders","/api/rectifications","/api/review-tasks"):
             cursor=parse_qs(env.get("QUERY_STRING","")).get("before",["9223372036854775807"])[0]
             if not re.fullmatch(r"[0-9]{1,19}",cursor) or int(cursor)>2**63-1:
                 raise Problem(400,"分页位置无效。")
+            if path=="/api/review-tasks":
+                return 200,store.inbox_rows(actor,int(cursor),officer=True),None
             if path=="/api/rectifications":
-                return 200,store.rectifications(actor,int(cursor)),None
+                pending=parse_qs(env.get("QUERY_STRING","")).get("pending")==["1"]
+                return 200,store.inbox_rows(actor,int(cursor),pending_only=pending),None
             return 200,store.listing(actor,officer,int(cursor)),None
         status=re.fullmatch("/api/orders/"+KEY+"/status",path)
         if status:
